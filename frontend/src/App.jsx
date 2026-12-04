@@ -1,167 +1,422 @@
-import { useEffect, useState, useCallback } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api } from "./api.js";
+import TopBar, { ShortcutsDialog } from "./components/TopBar.jsx";
+import Overview from "./components/Overview.jsx";
+import Sidebar from "./components/Sidebar.jsx";
+import FindingDetail from "./components/FindingDetail.jsx";
+import Toasts from "./components/Toasts.jsx";
+import ScanProgress from "./components/ScanProgress.jsx";
+import ActivityFeed from "./components/ActivityFeed.jsx";
 
-const API = import.meta.env.VITE_API ?? "http://localhost:8000";
-// Seeded users: 1 = developer, 2 = reviewer (Figure 6 actor model).
-const USERS = { developer: 1, reviewer: 2 };
-const SEV = { High: "text-red-700 bg-red-50 border-red-300", Medium: "text-amber-700 bg-amber-50 border-amber-300" };
-const DOT = { High: "bg-red-600", Medium: "bg-amber-500" };
+/* ---------------------------------------------------------------- theme ---- */
+
+function useTheme() {
+  const [theme, setTheme] = useState(() => {
+    try {
+      const saved = localStorage.getItem("lg-theme");
+      if (saved === "light" || saved === "dark") return saved;
+    } catch {
+      /* private mode or blocked storage — fall through to the OS preference */
+    }
+    return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  });
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", theme === "dark");
+    try {
+      localStorage.setItem("lg-theme", theme);
+    } catch {
+      /* not fatal: the theme simply will not persist */
+    }
+  }, [theme]);
+
+  // Stable identity: the keyboard effect depends on this, and a fresh function
+  // each render would tear down and re-add the window listener every time.
+  const toggle = useCallback(() => setTheme((t) => (t === "dark" ? "light" : "dark")), []);
+  return [theme, toggle];
+}
+
+/* --------------------------------------------------------------- toasts ---- */
+
+function useToasts() {
+  const [toasts, setToasts] = useState([]);
+  const dismiss = useCallback((id) => setToasts((ts) => ts.filter((t) => t.id !== id)), []);
+  const push = useCallback(
+    (message, tone = "info") => {
+      const id = Date.now() + Math.random();
+      setToasts((ts) => [...ts, { id, message, tone }]);
+      setTimeout(() => dismiss(id), tone === "error" ? 8000 : 5000);
+    },
+    [dismiss],
+  );
+  return { toasts, push, dismiss };
+}
+
+/* ------------------------------------------------------------------ app ---- */
 
 export default function App() {
+  const [theme, toggleTheme] = useTheme();
+  const { toasts, push, dismiss } = useToasts();
+
   const [role, setRole] = useState("reviewer");
-  const [findings, setFindings] = useState([]);
-  const [sel, setSel] = useState(null);
-  const [detail, setDetail] = useState(null);
-  const [audit, setAudit] = useState(null);
   const [repo, setRepo] = useState("");
-  const [msg, setMsg] = useState("");
-  const [feedback, setFeedback] = useState("");
+
+  const [findings, setFindings] = useState([]);
   const [groups, setGroups] = useState([]);
+  const [listLoading, setListLoading] = useState(true);
 
-  const call = useCallback(async (path, opts = {}, as = role) => {
-    const r = await fetch(API + path, {
-      ...opts,
-      headers: { "Content-Type": "application/json", "X-User-Id": USERS[as], ...(opts.headers || {}) },
-    });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(body.detail || r.statusText);
-    return body;
-  }, [role]);
+  // The selected finding lives in the URL (?finding=3) so a reviewer can send a
+  // colleague a link straight to it, and a refresh keeps the place.
+  const [selected, setSelected] = useState(() => {
+    const id = Number(new URLSearchParams(window.location.search).get("finding"));
+    return Number.isInteger(id) && id > 0 ? id : null;
+  });
+  const [detail, setDetail] = useState(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [deciding, setDeciding] = useState(false);
+  const [feedback, setFeedback] = useState("");
 
-  const load = useCallback(() => {
-    call("/findings/groups").then(setGroups).catch(() => {});
-    return call("/findings").then(setFindings).catch(e => setMsg(e.message));
-  }, [call]);
-  useEffect(() => { load(); }, [load]);
+  const [showAudit, setShowAudit] = useState(false);
+  const [audit, setAudit] = useState(null);
+  const [auditLoading, setAuditLoading] = useState(false);
+
+  const [online, setOnline] = useState(true);
+  const [chain, setChain] = useState(null);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+
+  // Live state: the scan being followed, the audit feed, and what just arrived.
+  const [scan, setScan] = useState(null);
+  const [feed, setFeed] = useState([]);
+  const [feedLoading, setFeedLoading] = useState(true);
+  const [freshLogs, setFreshLogs] = useState(() => new Set());
+  const [freshFindings, setFreshFindings] = useState(() => new Set());
+  const [visible, setVisible] = useState(() => !document.hidden);
+  const lastLog = useRef(0);
+  const knownFindings = useRef(null);
+
+  const repoInput = useRef(null);
+
+  /* ---- data loading ---- */
+
+  const refresh = useCallback(async () => {
+    try {
+      const [list, grouped] = await Promise.all([api.findings(), api.groups()]);
+      // Flag findings that were not there last time, so new arrivals glow briefly.
+      if (knownFindings.current) {
+        const added = list.filter((f) => !knownFindings.current.has(f.id)).map((f) => f.id);
+        if (added.length) {
+          setFreshFindings(new Set(added));
+          setTimeout(() => setFreshFindings(new Set()), 4000);
+        }
+      }
+      knownFindings.current = new Set(list.map((f) => f.id));
+      setFindings(list);
+      setGroups(grouped);
+      setOnline(true);
+    } catch (e) {
+      setOnline(e.status !== 0);
+      push(e.message, "error");
+    } finally {
+      setListLoading(false);
+    }
+  }, [push]);
+
+  const refreshChain = useCallback(() => {
+    api.verifyChain().then(setChain).catch(() => setChain(null));
+  }, []);
+
   useEffect(() => {
+    refresh();
+    refreshChain();
+    // Pick a running scan back up after a page refresh.
+    api
+      .scans(1)
+      .then(([latest]) => latest?.status === "running" && setScan(latest))
+      .catch(() => {});
+  }, [refresh, refreshChain]);
+
+  useEffect(() => {
+    const onVis = () => setVisible(!document.hidden);
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
+
+  /* ---- live polling ---- */
+
+  const scanning = scan?.status === "running";
+
+  const pollActivity = useCallback(async () => {
+    try {
+      const rows = await api.activity(lastLog.current, 40);
+      setOnline(true);
+      if (!rows.length) return;
+      const first = lastLog.current === 0;
+      lastLog.current = rows[0].log_id;
+      setFeed((prev) => [...rows, ...prev].slice(0, 80));
+      if (!first) {
+        setFreshLogs(new Set(rows.map((r) => r.log_id)));
+        // Something happened (here or in another tab): bring the list and chain up to date.
+        refresh();
+        refreshChain();
+      }
+    } catch (e) {
+      if (e.status === 0) setOnline(false);
+    } finally {
+      setFeedLoading(false);
+    }
+  }, [refresh, refreshChain]);
+
+  const pollScan = useCallback(async () => {
+    if (!scan || scan.status !== "running") return;
+    try {
+      const s = await api.scanStatus(scan.scan_id);
+      setScan(s);
+      if (s.status === "complete") {
+        push(`Scan ${s.scan_id} complete: ${s.findings} finding${s.findings === 1 ? "" : "s"} staged for review.`, "success");
+        refresh();
+        refreshChain();
+      } else if (s.status !== "running") {
+        push(`Scan ${s.scan_id} ${s.status}${s.error ? `: ${s.error}` : ""}`, "error");
+      }
+    } catch (e) {
+      if (e.status === 0) setOnline(false);
+    }
+  }, [scan, push, refresh, refreshChain]);
+
+  // Fast while a scan runs, relaxed when idle, stopped when the tab is hidden.
+  // The tick lives in a ref so the timer restarts only when the cadence changes.
+  const tick = useRef(null);
+  tick.current = () => {
+    pollActivity();
+    pollScan();
+  };
+  useEffect(() => {
+    if (!visible) return;
+    tick.current();
+    const t = setInterval(() => tick.current(), scanning ? 1000 : 4000);
+    return () => clearInterval(t);
+  }, [visible, scanning]);
+
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (selected) url.searchParams.set("finding", selected);
+    else url.searchParams.delete("finding");
+    window.history.replaceState(null, "", url);
+  }, [selected]);
+
+  // Load the selected finding's detail; drop the response if the selection moved on.
+  useEffect(() => {
+    if (!selected) {
+      setDetail(null);
+      return;
+    }
+    let live = true;
+    setDetailLoading(true);
+    setShowAudit(false);
     setAudit(null);
-    if (sel) call(`/findings/${sel}`).then(setDetail).catch(e => setMsg(e.message));
-    else setDetail(null);
-  }, [sel, call]);
+    setFeedback("");
+    api
+      .finding(selected)
+      .then((d) => live && setDetail(d))
+      .catch((e) => live && push(e.message, "error"))
+      .finally(() => live && setDetailLoading(false));
+    return () => {
+      live = false;
+    };
+  }, [selected, push]);
 
-  const scan = () =>
-    call("/scans", { method: "POST", body: JSON.stringify({ repo_path: repo }) }, "developer")
-      .then(r => { setMsg(`Scan ${r.scan_id} complete: ${r.findings} findings`); load(); })
-      .catch(e => setMsg(e.message));
+  /* ---- actions ---- */
 
-  const decide = d =>
-    call(`/findings/${sel}/decision`, { method: "POST", body: JSON.stringify({ decision: d, feedback }) }, "reviewer")
-      .then(f => {
-        setDetail(f); setFeedback("");
-        setMsg(d === "approve" ? `Fix merged (${f.file_path})` : `Decision recorded: ${d}`);
-        load();
-      })
-      .catch(e => setMsg(e.message));
+  const runScan = useCallback(async () => {
+    try {
+      const r = await api.scan(repo.trim());
+      setScan({ scan_id: r.scan_id, status: "running", stage: "detecting", done: 0, total: 0, findings: 0 });
+      push(`Scan ${r.scan_id} started. Follow it live below.`, "info");
+    } catch (e) {
+      push(e.message, "error");
+    }
+  }, [repo, push]);
 
-  const showAudit = () => call(`/audit/${sel}`, {}, "developer").then(setAudit);
+  const decide = useCallback(
+    async (decision) => {
+      if (!selected) return;
+      setDeciding(true);
+      try {
+        const updated = await api.decide(selected, decision, feedback);
+        setDetail(updated);
+        setFeedback("");
+        push(
+          decision === "approve"
+            ? `Fix merged into the base branch (${updated.file_path}).`
+            : `Decision recorded: ${decision.replace("_", " ")}.`,
+          decision === "approve" ? "success" : "info",
+        );
+        await refresh();
+        refreshChain();
+        if (showAudit) {
+          api.audit(selected).then(setAudit).catch(() => {});
+        }
+      } catch (e) {
+        push(e.message, "error");
+      } finally {
+        setDeciding(false);
+      }
+    },
+    [selected, feedback, push, refresh, refreshChain, showAudit],
+  );
 
-  const L = detail?.latest;
-  const canDecide = role === "reviewer" && detail?.status === "awaiting_review";
+  const toggleAudit = useCallback(() => {
+    if (showAudit) {
+      setShowAudit(false);
+      return;
+    }
+    setShowAudit(true);
+    if (!audit) {
+      setAuditLoading(true);
+      api
+        .audit(selected)
+        .then(setAudit)
+        .catch((e) => push(e.message, "error"))
+        .finally(() => setAuditLoading(false));
+    }
+  }, [showAudit, audit, selected, push]);
+
+  /* ---- keyboard shortcuts ---- */
+
+  const ids = useMemo(() => findings.map((f) => f.id), [findings]);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const tag = e.target.tagName;
+      const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+
+      if (e.key === "Escape") {
+        if (shortcutsOpen) setShortcutsOpen(false);
+        else if (typing) e.target.blur();
+        else setSelected(null);
+        return;
+      }
+      if (typing) return;
+
+      const move = (step) => {
+        if (!ids.length) return;
+        e.preventDefault();
+        const at = ids.indexOf(selected);
+        const next = at === -1 ? 0 : Math.min(Math.max(at + step, 0), ids.length - 1);
+        setSelected(ids[next]);
+      };
+
+      switch (e.key) {
+        case "j":
+        case "ArrowDown":
+          return move(1);
+        case "k":
+        case "ArrowUp":
+          return move(-1);
+        case "/":
+          e.preventDefault();
+          return repoInput.current?.focus();
+        case "d":
+          return toggleTheme();
+        case "?":
+          return setShortcutsOpen(true);
+        case "t":
+          if (selected) toggleAudit();
+          return;
+        case "a":
+          if (detail?.status === "awaiting_review" && role === "reviewer" && detail.latest?.verification === "resolved")
+            decide("approve");
+          return;
+        case "c":
+          if (detail?.status === "awaiting_review" && role === "reviewer") decide("request_changes");
+          return;
+        case "x":
+          if (detail?.status === "awaiting_review" && role === "reviewer") decide("reject");
+          return;
+        default:
+          return;
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [ids, selected, detail, role, decide, toggleAudit, toggleTheme, shortcutsOpen]);
+
+  /* ---- render ---- */
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-800">
-      <header className="bg-[#1f3864] text-white px-5 py-3 flex items-center gap-4">
-        <b className="text-lg">LegacyGuard</b>
-        <input value={repo} onChange={e => setRepo(e.target.value)} placeholder="path to target git repository"
-          className="flex-1 rounded px-2 py-1 text-sm text-slate-900" />
-        <button onClick={scan} disabled={!repo}
-          className="bg-white/20 hover:bg-white/30 rounded px-3 py-1 text-sm disabled:opacity-40">Trigger scan</button>
-        <select value={role} onChange={e => setRole(e.target.value)} className="text-slate-900 rounded px-2 py-1 text-sm">
-          <option value="reviewer">Reviewer</option>
-          <option value="developer">Developer</option>
-        </select>
-      </header>
-      {msg && <div className="bg-blue-50 border-b border-blue-200 px-5 py-2 text-sm">{msg}</div>}
-      <div className="grid md:grid-cols-[22rem_1fr]">
-        <aside className="border-r bg-white p-3 space-y-2 md:min-h-[calc(100vh-3rem)]">
-          <h2 className="text-sm font-semibold text-slate-500">By root cause ({groups.length})</h2>
-          {groups.map(g => (
-            <div key={g.rule_id} className="rounded border border-slate-200 p-2 text-xs">
-              <div className="font-semibold">{g.root_cause}</div>
-              <div className="text-slate-500">{g.cwe_id} · {g.count} location{g.count > 1 ? "s" : ""} · {g.verified_fixes} verified fix{g.verified_fixes === 1 ? "" : "es"}</div>
-            </div>
-          ))}
-          <h2 className="text-sm font-semibold text-slate-500 pt-2">All findings ({findings.length})</h2>
-          {findings.map(f => (
-            <button key={f.id} onClick={() => setSel(f.id)}
-              className={`w-full text-left rounded border p-3 ${sel === f.id ? "border-blue-500 bg-blue-50" : "border-slate-200 hover:bg-slate-50"}`}>
-              <div className="flex justify-between text-sm font-semibold">
-                <span>{f.cwe_name.split(" (")[0]}</span>
-                <span className="flex items-center gap-1"><i className={`w-2 h-2 rounded-full ${DOT[f.severity]}`} />{f.severity}</span>
-              </div>
-              <div className="text-xs text-slate-500">{f.file_path.split("/").pop()}:{f.line_number}</div>
-              <div className="text-xs text-slate-400">{f.status.replace("_", " ")}</div>
-            </button>
-          ))}
-          {!findings.length && <p className="text-sm text-slate-400">No findings yet. Trigger a scan.</p>}
-        </aside>
-        <main className="p-6 space-y-4">
-          {!detail && <p className="text-slate-400">Select a finding to review.</p>}
-          {detail && (
-            <>
-              <h1 className="text-xl font-bold">{detail.cwe_name} — {detail.file_path.split("/").pop()}:{detail.line_number}</h1>
-              <div className="flex gap-2 text-xs">
-                <span className={`border rounded px-2 py-0.5 ${SEV[detail.severity]}`}>{detail.cwe_id} — {detail.severity}</span>
-                {L && L.popia_flag !== "none" && (
-                  <span className="border rounded px-2 py-0.5 text-amber-800 bg-amber-50 border-amber-300">POPIA exposure: {L.popia_flag}</span>
-                )}
-              </div>
-              {L ? (
-                <>
-                  <section>
-                    <h3 className="font-semibold text-sm text-[#1f3864]">Why this matters</h3>
-                    <p className="text-sm">{L.explanation}</p>
-                  </section>
-                  <section>
-                    <h3 className="font-semibold text-sm text-[#1f3864]">
-                      Proposed fix {L.branch && <span className="font-normal text-slate-500">(staged on branch {L.branch})</span>}
-                    </h3>
-                    <pre className="bg-slate-100 border rounded p-3 text-xs overflow-x-auto">
-                      {L.patch_diff || "No safe automated fix was produced — human attention needed."}
-                    </pre>
-                  </section>
-                  <section>
-                    <h3 className="font-semibold text-sm text-[#1f3864]">Verification</h3>
-                    <p className="text-sm flex items-center gap-2">
-                      <i className={`w-3 h-3 rounded-full ${L.verification === "resolved" ? "bg-green-600" : "bg-red-600"}`} />
-                      {L.verification === "resolved"
-                        ? "Re-scan passed — finding no longer present on the staged branch."
-                        : `Not verified (${L.verification}). Attempts used: ${detail.attempts.length}.`}
-                    </p>
-                  </section>
-                </>
-              ) : <p className="text-sm">No fix attempts recorded.</p>}
-              {canDecide && (
-                <div className="space-y-2">
-                  <input value={feedback} onChange={e => setFeedback(e.target.value)}
-                    placeholder="Optional feedback for Request Changes" className="w-full border rounded px-2 py-1 text-sm" />
-                  <div className="flex gap-3">
-                    <button disabled={L?.verification !== "resolved"} onClick={() => decide("approve")}
-                      className="flex-1 border border-green-600 bg-green-50 text-green-800 font-semibold rounded py-2 disabled:opacity-40">Approve &amp; Merge</button>
-                    <button onClick={() => decide("request_changes")}
-                      className="flex-1 border border-amber-500 bg-amber-50 text-amber-800 font-semibold rounded py-2">Request Changes</button>
-                    <button onClick={() => decide("reject")}
-                      className="flex-1 border border-red-500 bg-red-50 text-red-800 font-semibold rounded py-2">Reject</button>
-                  </div>
-                </div>
-              )}
-              {role === "developer" && <p className="text-xs text-slate-500">Developers can scan and view the audit trail; switch to Reviewer to decide.</p>}
-              {detail.status === "merged" && <p className="text-green-700 font-semibold">✓ Fix merged to main</p>}
-              <button onClick={showAudit} className="text-sm text-blue-700 underline">View audit trail for this finding</button>
-              {audit && (
-                <ol className="border rounded bg-white p-3 text-sm space-y-1">
-                  {audit.map(a => (
-                    <li key={a.log_id}>
-                      <span className="font-mono text-xs text-slate-500">{a.timestamp.slice(11, 19)}</span>{" "}
-                      <b>{a.action.replace(/_/g, " ")}</b> — {a.detail} <span className="text-slate-400">({a.actor})</span>
-                    </li>
-                  ))}
-                  <li className="text-xs italic text-slate-400">Entries are hash-chained and cannot be edited or deleted.</li>
-                </ol>
-              )}
-            </>
-          )}
+    // On large screens the shell is a fixed-height app frame with two
+    // independently scrolling panes; below that it is an ordinary flowing page.
+    <div className="flex min-h-screen flex-col overflow-x-hidden lg:h-screen lg:min-h-0 lg:overflow-hidden">
+      <TopBar
+        repo={repo}
+        setRepo={setRepo}
+        onScan={runScan}
+        scanning={scanning}
+        role={role}
+        setRole={setRole}
+        theme={theme}
+        toggleTheme={toggleTheme}
+        online={online}
+        chain={chain}
+        onShowShortcuts={() => setShortcutsOpen(true)}
+        inputRef={repoInput}
+      />
+
+      {/* minmax(0,1fr): without it the track takes the min-content width of the
+          widest diff line and the whole page overflows sideways. */}
+      <div className="grid min-h-0 min-w-0 flex-1 lg:grid-cols-[23rem_minmax(0,1fr)] lg:overflow-hidden xl:grid-cols-[22rem_minmax(0,1fr)_21rem]">
+        <Sidebar
+          findings={findings}
+          groups={groups}
+          selected={selected}
+          onSelect={setSelected}
+          loading={listLoading}
+          freshIds={freshFindings}
+        />
+
+        <main className="min-w-0 space-y-4 p-4 lg:overflow-y-auto lg:p-6">
+          <ScanProgress scan={scan} onDismiss={() => setScan(null)} />
+          <Overview findings={findings} groups={groups} />
+          <FindingDetail
+            detail={detail}
+            loading={detailLoading}
+            role={role}
+            onDecide={decide}
+            deciding={deciding}
+            feedback={feedback}
+            setFeedback={setFeedback}
+            audit={audit}
+            auditLoading={auditLoading}
+            showAudit={showAudit}
+            onToggleAudit={toggleAudit}
+            chain={chain}
+          />
+          {/* Below xl the feed sits under the detail; at xl it gets its own column. */}
+          <ActivityFeed
+            className="max-h-96 xl:hidden"
+            entries={feed}
+            loading={feedLoading}
+            live={online && visible}
+            freshIds={freshLogs}
+            onSelect={setSelected}
+          />
         </main>
+
+        <aside className="hidden min-h-0 p-4 pl-0 xl:flex xl:flex-col">
+          <ActivityFeed
+            className="flex-1"
+            entries={feed}
+            loading={feedLoading}
+            live={online && visible}
+            freshIds={freshLogs}
+            onSelect={setSelected}
+          />
+        </aside>
       </div>
+
+      <Toasts toasts={toasts} dismiss={dismiss} />
+      <ShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
     </div>
   );
 }

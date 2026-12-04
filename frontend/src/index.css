@@ -1,1 +1,367 @@
 @import "tailwindcss";
+
+/* Tailwind v4 keeps `dark:` on prefers-color-scheme by default. The console lets
+   the reviewer choose, so bind `dark:` to a class on <html> instead. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "Cascadia Code", "Consolas", "SF Mono", monospace;
+
+  /* Institutional navy from the design report, extended into a usable ramp. */
+  --color-brand-50: #eef2fb;
+  --color-brand-100: #d8e1f5;
+  --color-brand-200: #b4c4ea;
+  --color-brand-300: #829bd8;
+  --color-brand-400: #5572bf;
+  --color-brand-500: #3a53a3;
+  --color-brand-600: #2b3f82;
+  --color-brand-700: #1f3864;
+  --color-brand-800: #182a4b;
+  --color-brand-900: #121f37;
+  --color-brand-950: #0b1322;
+
+  --radius-xl2: 0.875rem;
+}
+
+/* ---- surface tokens: one definition per theme, used by the @utility rules ---- */
+:root {
+  --surface-page: #f6f7fb;
+  --surface-raised: #ffffff;
+  --surface-sunken: #eceef5;
+  --surface-border: #dfe3ec;
+  --surface-border-strong: #c7cddc;
+  --text-strong: #111a2e;
+  --text-body: #37415a;
+  --text-muted: #6b7591;
+  --ring-focus: #5572bf;
+  --glow-a: rgb(85 114 191 / 0.16);
+  --glow-b: rgb(139 92 246 / 0.1);
+  --dot: rgb(17 26 46 / 0.06);
+  --glass: rgb(255 255 255 / 0.72);
+  --shadow-card: 0 1px 2px rgb(16 24 40 / 0.04), 0 1px 3px rgb(16 24 40 / 0.06);
+  --shadow-card-hover: 0 8px 24px -8px rgb(16 24 40 / 0.14);
+  color-scheme: light;
+
+  /* Status fills for the remediation bar. Steps validated against the card
+     surface (#ffffff) with scripts/validate_palette.js: lightness band, chroma,
+     CVD separation and normal-vision separation all pass. The sub-3:1 contrast
+     warning is relieved by the always-visible legend labels and counts. */
+  --chart-awaiting: #3a53a3;
+  --chart-merged: #10b981;
+  --chart-changes: #f59e0b;
+  --chart-rejected: #f43f5e;
+}
+
+.dark {
+  --surface-page: #0b1018;
+  --surface-raised: #121825;
+  --surface-sunken: #0e1420;
+  --surface-border: #222c3f;
+  --surface-border-strong: #33405a;
+  --text-strong: #f2f5fb;
+  --text-body: #c2cadb;
+  --text-muted: #8a95ad;
+  --ring-focus: #829bd8;
+  --glow-a: rgb(79 111 192 / 0.22);
+  --glow-b: rgb(139 92 246 / 0.12);
+  --dot: rgb(255 255 255 / 0.045);
+  --glass: rgb(18 24 37 / 0.7);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.3), inset 0 1px 0 rgb(255 255 255 / 0.03);
+  --shadow-card-hover: 0 10px 30px -10px rgb(0 0 0 / 0.6);
+  color-scheme: dark;
+
+  /* Dark mode is re-stepped, not flipped: these pass every check against the
+     dark card surface (#121825), where the light steps fail the band. */
+  --chart-awaiting: #4f6fc0;
+  --chart-merged: #047857;
+  --chart-changes: #d97706;
+  --chart-rejected: #be123c;
+}
+
+@utility surface {
+  background-color: var(--surface-raised);
+  border-color: var(--surface-border);
+}
+@utility surface-sunken {
+  background-color: var(--surface-sunken);
+}
+@utility hairline {
+  border-color: var(--surface-border);
+}
+@utility hairline-strong {
+  border-color: var(--surface-border-strong);
+}
+@utility text-strong {
+  color: var(--text-strong);
+}
+@utility text-body {
+  color: var(--text-body);
+}
+@utility text-muted {
+  color: var(--text-muted);
+}
+
+html {
+  background-color: var(--surface-page);
+}
+
+/* Ambient page: two soft brand glows and a faint dot grid. Fixed, so panes
+   scroll over it rather than dragging it along. */
+body {
+  margin: 0;
+  background-color: var(--surface-page);
+  background-image:
+    radial-gradient(60rem 30rem at 12% -10%, var(--glow-a), transparent 60%),
+    radial-gradient(50rem 28rem at 100% 0%, var(--glow-b), transparent 60%),
+    radial-gradient(circle at 1px 1px, var(--dot) 1px, transparent 0);
+  background-size: auto, auto, 22px 22px;
+  background-attachment: fixed;
+  color: var(--text-body);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* Keyboard users get a visible ring; mouse users do not. */
+:focus-visible {
+  outline: 2px solid var(--ring-focus);
+  outline-offset: 2px;
+}
+
+/* Thin scrollbars so the three-pane layout does not gain chunky grey gutters. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--surface-border-strong) transparent;
+}
+*::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--surface-border-strong);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@keyframes lg-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes lg-slide-in {
+  from {
+    opacity: 0;
+    transform: translateX(16px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+@keyframes lg-shimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+@keyframes lg-pulse-ring {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 55%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 7px color-mix(in srgb, currentColor 0%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 0%, transparent);
+  }
+}
+
+.animate-rise {
+  animation: lg-rise 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.animate-slide-in {
+  animation: lg-slide-in 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.animate-pulse-ring {
+  animation: lg-pulse-ring 2s ease-out infinite;
+}
+
+/* Skeleton shimmer for the first load of the findings list. */
+.skeleton {
+  position: relative;
+  overflow: hidden;
+  background: var(--surface-sunken);
+}
+.skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--surface-border) 70%, transparent), transparent);
+  animation: lg-shimmer 1.5s infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* ------------------------------------------------------------ modern layer -- */
+
+.glass {
+  background-color: var(--glass);
+  backdrop-filter: saturate(180%) blur(14px);
+  -webkit-backdrop-filter: saturate(180%) blur(14px);
+  position: sticky;
+}
+
+.card-shadow {
+  box-shadow: var(--shadow-card);
+}
+.tile {
+  transition:
+    transform 0.2s ease,
+    box-shadow 0.2s ease;
+}
+.tile:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-card-hover);
+}
+
+.logo-mark {
+  background: linear-gradient(135deg, var(--color-brand-400), var(--color-brand-700) 55%, #7c3aed);
+  box-shadow:
+    0 6px 16px -4px rgb(58 83 163 / 0.55),
+    inset 0 1px 0 rgb(255 255 255 / 0.25);
+}
+.text-gradient {
+  background: linear-gradient(90deg, var(--color-brand-500), #8b5cf6);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.dark .text-gradient {
+  background: linear-gradient(90deg, var(--color-brand-300), #c4b5fd);
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+
+/* Scan card borders that breathe while work is in flight. */
+.glow-brand {
+  border-color: color-mix(in srgb, var(--color-brand-400) 55%, transparent);
+  animation: lg-breathe 2.4s ease-in-out infinite;
+}
+.glow-ok {
+  border-color: color-mix(in srgb, #10b981 50%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, #10b981 12%, transparent);
+}
+@keyframes lg-breathe {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-brand-400) 0%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-brand-400) 18%, transparent);
+  }
+}
+
+/* Determinate progress with a moving sheen. */
+.progress-fill {
+  background: linear-gradient(90deg, var(--color-brand-500), #8b5cf6, var(--color-brand-500));
+  background-size: 200% 100%;
+  animation: lg-sheen 1.6s linear infinite;
+}
+@keyframes lg-sheen {
+  to {
+    background-position: -200% 0;
+  }
+}
+
+/* Indeterminate beam under the top bar while scanning. */
+.scan-beam {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  overflow: hidden;
+}
+.scan-beam::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 35%;
+  background: linear-gradient(90deg, transparent, var(--color-brand-400), #8b5cf6, transparent);
+  animation: lg-beam 1.3s ease-in-out infinite;
+}
+@keyframes lg-beam {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+
+/* The scan icon sweeps while detecting. */
+.animate-scan {
+  animation: lg-scan 1.4s ease-in-out infinite;
+}
+@keyframes lg-scan {
+  0%,
+  100% {
+    transform: translateY(-1.5px);
+  }
+  50% {
+    transform: translateY(1.5px);
+  }
+}
+
+/* A feed entry slides in; a new finding gets a brief brand halo. */
+.animate-feed-in {
+  animation: lg-feed-in 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes lg-feed-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+    background-color: color-mix(in srgb, var(--color-brand-400) 14%, transparent);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+    background-color: transparent;
+  }
+}
+.animate-new-finding {
+  animation:
+    lg-rise 0.35s cubic-bezier(0.22, 1, 0.36, 1) both,
+    lg-halo 2.4s ease-out 0.1s;
+}
+@keyframes lg-halo {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-brand-400) 60%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 8px color-mix(in srgb, var(--color-brand-400) 0%, transparent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tile:hover {
+    transform: none;
+  }
+}

@@ -21,3 +21,7 @@ LLM_PROVIDER = os.getenv("LEGACYGUARD_LLM", "openai" if os.getenv("LLM_BASE_URL"
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "")          # e.g. http://localhost:11434/v1 (Ollama)
 LLM_API_KEY = os.getenv("LLM_API_KEY", "ollama")      # Ollama ignores it; Groq/Gemini need a real free key
 LLM_MODEL = os.getenv("LLM_MODEL", "")                # e.g. qwen2.5-coder:7b
+
+# Browser origins allowed to call the API (comma-separated). The Vite dev server by default.
+CORS_ORIGINS = [o.strip() for o in os.getenv(
+    "LEGACYGUARD_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if o.strip()]

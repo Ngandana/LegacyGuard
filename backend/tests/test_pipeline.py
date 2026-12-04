@@ -133,3 +133,38 @@ def test_findings_grouped_by_root_cause(env):
     assert sum(g["count"] for g in groups) == 5
     assert {g["rule_id"] for g in groups} >= {"lg-hardcoded-credential", "lg-sql-injection"}
     assert all(len(g["locations"]) == g["count"] for g in groups)
+
+
+def wait_for_scan(c, scan_id, timeout=60):
+    import time
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        s = c.get(f"/scans/{scan_id}", headers=DEV).json()
+        if s["status"] != "running":
+            return s
+        time.sleep(0.2)
+    raise AssertionError("background scan did not finish")
+
+
+def test_background_scan_reports_progress_and_feeds_activity(env):
+    c, repo, _ = env
+    r = c.post("/scans", json={"repo_path": str(repo), "background": True}, headers=DEV)
+    assert r.status_code == 200 and r.json()["status"] == "running"
+    done = wait_for_scan(c, r.json()["scan_id"])
+    assert done["status"] == "complete" and done["findings"] == 5
+    assert done["done"] == done["total"] == 5
+    feed = c.get("/activity", headers=DEV).json()
+    assert feed[0]["action"] == "scan_complete"  # newest first
+    newest = feed[0]["log_id"]
+    assert c.get(f"/activity?after={newest}", headers=DEV).json() == []
+    assert all(e["timestamp"].endswith(("Z", "+00:00")) for e in feed)
+    assert c.get("/audit/verify", headers=DEV).json()["valid"] is True
+
+
+def test_second_scan_rejected_while_one_is_running(env):
+    c, repo, Session = env
+    from app.models import Scan
+    with Session() as s:
+        s.add(Scan(repo_id=1, user_id=1, status="running"))
+        s.commit()
+    assert c.post("/scans", json={"repo_path": str(repo), "background": True}, headers=DEV).status_code == 409

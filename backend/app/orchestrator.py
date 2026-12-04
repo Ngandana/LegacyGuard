@@ -1,5 +1,6 @@
 """Scan Orchestrator (Module 1) + the triage-and-fix loop (Section 3.2.2) + Human Review merge (Module 5)."""
 import subprocess
+import threading
 from pathlib import Path
 
 from sqlalchemy.orm import Session
@@ -26,26 +27,79 @@ def validate_scope(path: str) -> Path:
     return p
 
 
-def run_scan(db: Session, user: User, repo_path: str, trigger: str = "manual") -> Scan:
+# One writer at a time. Every audit entry reads the previous entry's hash, so two
+# concurrent writers (a background scan and a reviewer's decision) could otherwise
+# fork the chain; they would also race on the target repository's git worktrees.
+WRITE_LOCK = threading.RLock()
+
+# Live progress for running scans, read by GET /scans/{id}. In-memory on purpose:
+# it is a view of work in flight, and the durable record is the audit log.
+PROGRESS: dict[int, dict] = {}
+
+
+def start_scan(db: Session, user: User, repo_path: str, trigger: str = "manual") -> tuple[Scan, Path]:
+    """Validate scope and record the scan. Cheap, so the API can answer before the work starts."""
     root = validate_scope(repo_path)
-    repo = db.query(Repository).filter_by(url=str(root)).first() or Repository(name=root.name, url=str(root))
-    db.add(repo)
-    db.flush()
-    scan = Scan(repo_id=repo.repo_id, user_id=user.user_id, trigger=trigger)
-    db.add(scan)
-    db.flush()
-    audit.log(db, "scan", scan.scan_id, "scan_started", f"scan of {root.name} ({config.BASE_BRANCH})", user.name)
-    for f in run_static_analysis(root):
-        finding = Finding(scan_id=scan.scan_id, **f)
-        db.add(finding)
+    with WRITE_LOCK:
+        if db.query(Scan).filter_by(status="running").first():
+            raise Conflict("a scan is already running; wait for it to finish")
+        repo = db.query(Repository).filter_by(url=str(root)).first() or Repository(name=root.name, url=str(root))
+        db.add(repo)
         db.flush()
-        audit.log(db, "finding", finding.finding_id, "finding_recorded",
-                  f"{f['cwe_id']} at {f['file_path']}:{f['line_number']}", "static-analysis-wrapper", finding.finding_id)
-        triage_and_fix(db, finding, root)
-    scan.status = "complete"
-    audit.log(db, "scan", scan.scan_id, "scan_complete", f"{len(scan.findings)} findings", "system")
-    db.commit()
+        scan = Scan(repo_id=repo.repo_id, user_id=user.user_id, trigger=trigger)
+        db.add(scan)
+        db.flush()
+        audit.log(db, "scan", scan.scan_id, "scan_started", f"scan of {root.name} ({config.BASE_BRANCH})", user.name)
+        db.commit()
+    PROGRESS[scan.scan_id] = {"stage": "detecting", "total": 0, "done": 0, "current": None}
+    return scan, root
+
+
+def execute_scan(db: Session, scan: Scan, root: Path) -> Scan:
+    """Detect, then triage/stage/verify each finding. Commits per finding so progress is visible live."""
+    progress = PROGRESS.setdefault(scan.scan_id, {"stage": "detecting", "total": 0, "done": 0, "current": None})
+    try:
+        detected = run_static_analysis(root)
+        progress.update(stage="triaging", total=len(detected))
+        for f in detected:
+            progress["current"] = f"{f['cwe_id']} {f['file_path']}:{f['line_number']}"
+            with WRITE_LOCK:
+                finding = Finding(scan_id=scan.scan_id, **f)
+                db.add(finding)
+                db.flush()
+                audit.log(db, "finding", finding.finding_id, "finding_recorded",
+                          f"{f['cwe_id']} at {f['file_path']}:{f['line_number']}", "static-analysis-wrapper",
+                          finding.finding_id)
+                triage_and_fix(db, finding, root)
+                db.commit()
+            progress["done"] += 1
+        with WRITE_LOCK:
+            scan.status = "complete"
+            audit.log(db, "scan", scan.scan_id, "scan_complete", f"{len(scan.findings)} findings", "system")
+            db.commit()
+        progress.update(stage="complete", current=None)
+    except Exception as e:  # a background scan has no caller to raise to: record the failure instead
+        db.rollback()
+        with WRITE_LOCK:
+            scan.status = "failed"
+            audit.log(db, "scan", scan.scan_id, "scan_failed", f"{type(e).__name__}: {e}"[:500], "system")
+            db.commit()
+        progress.update(stage="failed", current=None, error=str(e))
+        raise
     return scan
+
+
+def run_scan(db: Session, user: User, repo_path: str, trigger: str = "manual") -> Scan:
+    scan, root = start_scan(db, user, repo_path, trigger)
+    return execute_scan(db, scan, root)
+
+
+def mark_interrupted(db: Session) -> None:
+    """A scan left 'running' by a restart will never finish; say so rather than block new scans."""
+    for scan in db.query(Scan).filter_by(status="running"):
+        scan.status = "interrupted"
+        audit.log(db, "scan", scan.scan_id, "scan_interrupted", "backend restarted while scanning", "system")
+    db.commit()
 
 
 def _finding_dict(f: Finding) -> dict:
@@ -94,6 +148,11 @@ def triage_and_fix(db: Session, finding: Finding, root: Path, feedback: str = ""
 
 
 def decide(db: Session, finding_id: int, reviewer: User, decision: str, feedback: str = "") -> Finding:
+    with WRITE_LOCK:
+        return _decide(db, finding_id, reviewer, decision, feedback)
+
+
+def _decide(db: Session, finding_id: int, reviewer: User, decision: str, feedback: str = "") -> Finding:
     if reviewer.role != "reviewer":
         raise Forbidden("only a reviewer may decide")
     finding = db.get(Finding, finding_id)
